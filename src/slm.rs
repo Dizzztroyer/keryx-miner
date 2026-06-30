@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokenizers::Tokenizer;
 
 use crate::models::{ModelFormat, ModelSpec};
+use sha2::{Digest, Sha256};
 
 const IPFS_GATEWAY: &str = "https://keryx-labs.com";
 // Legacy lineup (pre-OPoI-v2) system prompts.
@@ -253,6 +254,51 @@ fn ipfs_url(cid: &str) -> String {
     format!("{}/ipfs/{}", IPFS_GATEWAY, cid)
 }
 
+/// Verify a freshly-downloaded weight file's sha2-256 digest matches the model's pinned
+/// `model_id` before trusting it for mining/inference. `model_id` is defined (see
+/// `models.rs`) as exactly sha2-256(primary_weight_file) — the same digest IPFS embeds in the
+/// CIDv0 the file was fetched by — so this is a direct, zero-extra-trust integrity check
+/// against an identifier already baked into the binary.
+///
+/// Why this matters: `download_file` fetches over a plain HTTPS GET from a single
+/// centralized gateway (`IPFS_GATEWAY`) via `ureq`, NOT through a local IPFS daemon that
+/// verifies each block's multihash as it arrives. Nothing upstream of this check confirms the
+/// bytes written to disk actually match the requested CID — a compromised or misconfigured
+/// gateway, a CDN serving stale/substituted content, or an in-flight corruption that still
+/// happens to satisfy `download_file`'s Content-Length/Content-Range bookkeeping would
+/// otherwise be written straight to `model.gguf`/`model.safetensors`, marked `.ok`, and loaded
+/// for mining + inference with no check ever performed. Run only right after a fresh download
+/// (callers never reach this on a cache-hit load) since hashing a 10-40 GB file on every
+/// restart would be a real startup-latency cost for no benefit once a file has already passed
+/// this check once.
+fn verify_weight_hash(path: &std::path::Path, expected: &[u8; 32], label: &str) -> Result<()> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("open {} for hash verification", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1_048_576];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    if &digest != expected {
+        // Delete the bad file so a retry doesn't see a complete-looking (right size) but wrong
+        // file and skip re-downloading. (The `.ok` flag is never reached on this error path,
+        // but the weight file itself would otherwise sit on disk looking complete.)
+        let _ = std::fs::remove_file(path);
+        return Err(anyhow!(
+            "{}: downloaded weight file hash mismatch (expected {}, got {}) — file deleted, will re-download on next start",
+            label,
+            hex::encode(expected),
+            hex::encode(digest)
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_safetensors(spec: &ModelSpec) -> Result<(std::path::PathBuf, std::path::PathBuf, Vec<std::path::PathBuf>)> {
     let dir = model_dir(spec);
     let tok = dir.join("tokenizer.json");
@@ -277,6 +323,21 @@ fn ensure_safetensors(spec: &ModelSpec) -> Result<(std::path::PathBuf, std::path
         if spec.weight_cids.len() > 1 { eprintln!("[keryx-miner] Shard {}/{}", i + 1, spec.weight_cids.len()); }
         download_file(&ipfs_url(cid), path)?;
     }
+    // `model_id` is documented (models.rs) as sha2-256 of the single primary weight file, so
+    // it only pins an unambiguous expected digest for single-shard models. No model in the
+    // current registry has more than one shard (`grep weight_cids: &\[` confirms this), but if
+    // a multi-shard model is ever added without a matching registry change, skip rather than
+    // guess which shard (or what combination) `model_id` is supposed to refer to.
+    if wts.len() == 1 {
+        verify_weight_hash(&wts[0], &spec.model_id, spec.name)?;
+    } else {
+        log::warn!(
+            "SlmEngine: model '{}' has {} weight shards — skipping download integrity check, \
+             model_id only pins a single primary weight file",
+            spec.name,
+            wts.len()
+        );
+    }
     std::fs::write(&ok_flag, b"").with_context(|| format!("write .ok flag {}", ok_flag.display()))?;
     eprintln!("[keryx-miner] Model '{}' ready.\n", spec.name);
     Ok((tok, cfg, wts))
@@ -298,6 +359,7 @@ fn ensure_gguf(spec: &ModelSpec) -> Result<(std::path::PathBuf, std::path::PathB
     eprintln!("\n[keryx-miner] Downloading model '{}' via IPFS. This happens once.\n", spec.name);
     if !tok.exists() { download_file(&ipfs_url(spec.tokenizer_cid), &tok)?; }
     download_file(&ipfs_url(spec.weight_cids[0]), &gguf)?;
+    verify_weight_hash(&gguf, &spec.model_id, spec.name)?;
     std::fs::write(&ok_flag, b"").with_context(|| format!("write .ok flag {}", ok_flag.display()))?;
     eprintln!("[keryx-miner] Model '{}' ready.\n", spec.name);
     Ok((tok, gguf))
@@ -1104,5 +1166,104 @@ pub fn pom_shared(
         ModelInner::QuantizedQwen3Split(m) => Some((e.device.clone(), m.pom_quant_tensors())),
         ModelInner::QuantizedSplit(m) => Some((e.device.clone(), m.pom_quant_tensors())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod weight_hash_tests {
+    use super::verify_weight_hash;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher.finalize().into()
+    }
+
+    #[test]
+    fn accepts_file_matching_expected_hash() {
+        let dir = std::env::temp_dir().join(format!("krx_wht_ok_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let bytes = b"this is a stand-in for real weight bytes";
+        std::fs::File::create(&path).unwrap().write_all(bytes).unwrap();
+        let expected = sha256_of(bytes);
+
+        let result = verify_weight_hash(&path, &expected, "test-model");
+
+        assert!(result.is_ok(), "expected Ok, got {:?}", result.err());
+        // A correctly-verified file must NOT be deleted.
+        assert!(path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_and_deletes_file_with_wrong_hash() {
+        // Real failure mode this guards against: a gateway/CDN serves substituted or corrupted
+        // bytes that still arrive complete (matching Content-Length), so download_file's own
+        // completeness check would otherwise wave it straight through to mining/inference.
+        let dir = std::env::temp_dir().join(format!("krx_wht_bad_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(b"corrupted-or-substituted-payload")
+            .unwrap();
+        // Expected hash of totally different (correct) content — guaranteed mismatch.
+        let expected = sha256_of(b"the real expected weight file bytes");
+
+        let result = verify_weight_hash(&path, &expected, "test-model");
+
+        assert!(result.is_err(), "expected Err on hash mismatch");
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("hash mismatch"), "unexpected error message: {msg}");
+        // The bad file must be deleted so a retry re-downloads instead of treating a
+        // complete-looking-but-wrong file as already present.
+        assert!(!path.exists(), "mismatched weight file should have been deleted");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn errors_cleanly_when_file_is_missing() {
+        let dir = std::env::temp_dir().join(format!("krx_wht_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("does-not-exist.gguf");
+        let expected = [0u8; 32];
+
+        let result = verify_weight_hash(&path, &expected, "test-model");
+
+        assert!(result.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn detects_mismatch_across_a_multi_chunk_file() {
+        // download_file streams writes in chunks; verify_weight_hash reads back in 1MiB
+        // buffers, so exercise a file larger than one read buffer to make sure the chunked
+        // hashing loop actually accumulates over the whole file rather than just the first
+        // read.
+        let dir = std::env::temp_dir().join(format!("krx_wht_multi_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let mut bytes = vec![0u8; 3 * 1_048_576 + 12345];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        std::fs::File::create(&path).unwrap().write_all(&bytes).unwrap();
+        let expected = sha256_of(&bytes);
+
+        assert!(verify_weight_hash(&path, &expected, "test-model").is_ok());
+
+        // Now flip one byte near the very end — past the first couple of 1MiB read chunks —
+        // and confirm the mismatch is still caught (not just the first chunk being hashed).
+        let mut corrupted = bytes.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xFF;
+        std::fs::File::create(&path).unwrap().write_all(&corrupted).unwrap();
+
+        let result = verify_weight_hash(&path, &expected, "test-model");
+        assert!(result.is_err(), "single-byte corruption near EOF must be detected");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
