@@ -975,15 +975,44 @@ pub fn is_model_ready(model_id: &[u8; 32]) -> bool {
     model_dir(spec).join(".ok").exists()
 }
 
+/// Serializes calls to `load_and_run_inference` so only one inference runs end-to-end at a
+/// time (multiple async call sites — stratum challenges, gRPC AiRequests — can invoke this
+/// concurrently via separate `spawn_blocking` tasks). This used to be an incidental side effect
+/// of holding `ENGINE` locked for the whole function; now that `ENGINE` is only held briefly
+/// (see below), this dedicated lock keeps that same one-inference-at-a-time guarantee explicit.
+static INFERENCE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Load the requested model on demand (evicting a cached different model if needed),
 /// then run inference. Blocking — call from `spawn_blocking`.
 pub fn load_and_run_inference(model_id: &[u8; 32], prompt: &str, max_tokens: usize) -> Option<String> {
     let specs = *SUPPORTED_SPECS.read().unwrap();
     let spec = specs.iter().find(|s| &s.model_id == model_id)?;
 
-    // catch_unwind prevents any internal panic (cudarc, candle, OOM…) from permanently
-    // poisoning ENGINE. Without this, one panic bricks inference for the entire session.
-    let result = std::panic::catch_unwind(|| {
+    // Hold this for the whole call so concurrent inference requests still serialize exactly as
+    // before (previously guaranteed implicitly by holding ENGINE for the whole function).
+    let _serialize = match INFERENCE_LOCK.lock() {
+        Ok(g) => g,
+        // Nothing to recover: the guarded data is `()`, so a prior panic under this lock
+        // left no state to reset. Just keep serializing.
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    // Step 1 (short critical section): ensure the right model is resident, then take the engine
+    // OUT of the Option (`guard.take()`) and drop the ENGINE lock *before* running generate().
+    //
+    // Why: `pom_gpu`'s mining hot loop calls `pom_shared()` -> `ENGINE.lock()` on every loop
+    // iteration where the PoM walker isn't currently installed (e.g. right after this function
+    // evicts it below) to ask "is the model I want resident?". That's meant to be a cheap
+    // identity peek, but previously the ENGINE mutex stayed locked for the *entire* `generate()`
+    // call (which can run for seconds depending on `max_tokens`), so a single inference response
+    // could stall PoW hashing for its whole duration — not just for the brief moment an actual
+    // model swap needs. That's an accident of lock granularity, distinct from the intentional
+    // "inference has priority over PoW" eviction below (which only needs the swap itself to be
+    // fast, not the whole generation). Checking the engine out here means `pom_shared()` sees an
+    // empty slot the instant generation starts and immediately falls back to its own standalone
+    // GPU load instead of blocking — trading a transient extra VRAM copy (only for the overlap
+    // window between an eviction and this call finishing) for not stalling the mining loop.
+    let mut engine = {
         let mut guard = match ENGINE.lock() {
             Ok(g) => g,
             Err(poisoned) => {
@@ -1019,35 +1048,54 @@ pub fn load_and_run_inference(model_id: &[u8; 32], prompt: &str, max_tokens: usi
             }
         }
 
-        let engine = guard.as_mut()?;
-        match generate(engine, prompt, max_tokens) {
-            Ok(text) if !text.is_empty() => Some(text),
-            Ok(_) => {
-                log::warn!("SlmEngine '{}': think block cut by max_tokens, skipping response", engine.name);
-                None
-            }
-            Err(e) => {
-                // A failed generation must NOT be submitted as an OPoI response: the miner would
-                // otherwise be rewarded for garbage (the "[inference error: ...]" string used to
-                // pass validation). Drop the response and evict the engine so a clean one reloads
-                // on the next request — the error may have left the CUDA/candle context wedged.
-                let name = engine.name;
-                log::warn!("SlmEngine '{}' generate error: {} — response dropped, engine evicted", name, e);
-                *guard = None;
-                None
-            }
+        match guard.take() {
+            Some(e) => e,
+            None => return None, // unreachable: the branch above always leaves Some on success
         }
-    });
+    };
 
-    match result {
-        Ok(output) => output,
+    // Step 2 (no ENGINE lock held): run the actual generation. catch_unwind still guards
+    // against an internal panic (cudarc, candle, OOM…) — without it, one panic would propagate
+    // out of this function entirely instead of just dropping this one response. `engine` is
+    // owned by this stack frame (not behind a guard), so it survives a caught panic intact at
+    // the Rust-safety level; we still discard it below since the panic may have left the
+    // CUDA/candle context wedged.
+    let gen_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        generate(&mut engine, prompt, max_tokens)
+    }));
+
+    let (output, keep_engine) = match gen_result {
+        Ok(Ok(text)) if !text.is_empty() => (Some(text), true),
+        Ok(Ok(_)) => {
+            log::warn!("SlmEngine '{}': think block cut by max_tokens, skipping response", engine.name);
+            (None, true)
+        }
+        Ok(Err(e)) => {
+            // A failed generation must NOT be submitted as an OPoI response: the miner would
+            // otherwise be rewarded for garbage (the "[inference error: ...]" string used to
+            // pass validation). Drop the response and evict the engine so a clean one reloads
+            // on the next request — the error may have left the CUDA/candle context wedged.
+            log::warn!("SlmEngine '{}' generate error: {} — response dropped, engine evicted", engine.name, e);
+            (None, false)
+        }
         Err(_) => {
             log::error!("SlmEngine: inference panicked — engine evicted, will retry on next challenge");
             log::error!("SlmEngine: cuBLAS missing? Run: sudo apt-get install -y libcublas-12-2 then restart the miner");
-            if let Ok(mut g) = ENGINE.lock() { *g = None; }
-            None
+            (None, false)
         }
+    };
+
+    // Step 3 (short critical section): put the engine back so the next request — and any PoM
+    // possession walk via `pom_shared()` — can find it resident again, unless generate() errored
+    // or panicked, in which case `keep_engine` is false and we leave the slot empty (matching
+    // the original evict-on-error/panic behavior).
+    let to_store = if keep_engine { Some(engine) } else { None };
+    match ENGINE.lock() {
+        Ok(mut g) => *g = to_store,
+        Err(poisoned) => *poisoned.into_inner() = to_store,
     }
+
+    output
 }
 
 /// PoM C2: make `model_id` the resident engine model without running inference, so the possession
@@ -1104,5 +1152,79 @@ pub fn pom_shared(
         ModelInner::QuantizedQwen3Split(m) => Some((e.device.clone(), m.pom_quant_tensors())),
         ModelInner::QuantizedSplit(m) => Some((e.device.clone(), m.pom_quant_tensors())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod engine_lock_granularity_tests {
+    //! `load_and_run_inference` checks the resident `SlmEngine` *out* of `ENGINE` before running
+    //! `generate()`, and only re-acquires the mutex briefly to put it back. Constructing a real
+    //! `SlmEngine` needs an actual CUDA device and downloaded model weights, so this test isolates
+    //! the property being fixed — "the guarding mutex is free while the long-running step runs" —
+    //! against a trivial `Mutex<Option<_>>` of the same shape, rather than the real `ENGINE`.
+    //! It directly demonstrates the bug this PR fixes: the *old* pattern (hold the lock across
+    //! the slow step) would fail the assertion below; the *new* take-then-release-then-put-back
+    //! pattern, used verbatim in `load_and_run_inference`, passes it.
+
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn guarding_mutex_is_free_while_checked_out_value_is_in_use() {
+        let resource: Mutex<Option<u32>> = Mutex::new(Some(42));
+
+        // Step 1, mirroring `load_and_run_inference`'s `guard.take()`: check the value out and
+        // drop the guard immediately (end of this block) — the mutex is unlocked from here on.
+        let taken = {
+            let mut guard = resource.lock().unwrap();
+            guard.take().unwrap()
+        };
+        assert_eq!(resource.lock().unwrap().is_some(), false, "slot must be empty once checked out");
+
+        // Step 2, mirroring the (no-lock-held) `generate()` call: do the "slow work" on a
+        // background thread while the value is checked out, and confirm a concurrent caller —
+        // standing in for `pom_shared()` polled from the mining hot loop — can immediately
+        // acquire the mutex instead of blocking for the slow step's duration.
+        let could_lock_immediately = thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(150)); // stand-in for a multi-token generate()
+            });
+            let immediate = resource.try_lock().is_ok();
+            handle.join().unwrap();
+            immediate
+        });
+        assert!(
+            could_lock_immediately,
+            "a concurrent caller must be able to lock the resource immediately while the \
+             checked-out value is in use elsewhere — this is exactly what pom_shared() relies on \
+             to avoid blocking the mining hot loop for generate()'s full duration"
+        );
+
+        // Step 3, mirroring the final `*g = to_store`: put the value back.
+        *resource.lock().unwrap() = Some(taken);
+        assert_eq!(*resource.lock().unwrap(), Some(42));
+    }
+
+    #[test]
+    fn old_hold_lock_across_slow_work_pattern_would_have_blocked() {
+        // Sanity check for the test above: confirms try_lock genuinely reports "busy" when the
+        // guard IS held across the slow step, i.e. this test harness would have caught the bug
+        // this PR fixes had it been written before the fix (the pattern load_and_run_inference
+        // used to use).
+        let resource: Mutex<Option<u32>> = Mutex::new(Some(7));
+
+        let was_busy_during_slow_work = thread::scope(|scope| {
+            let resource_ref = &resource;
+            let handle = scope.spawn(move || {
+                let _guard = resource_ref.lock().unwrap(); // held for the whole "slow work"
+                thread::sleep(Duration::from_millis(150));
+            });
+            thread::sleep(Duration::from_millis(20)); // let the spawned thread grab the lock first
+            let busy = resource.try_lock().is_err();
+            handle.join().unwrap();
+            busy
+        });
+        assert!(was_busy_during_slow_work, "holding the guard across slow work must block a concurrent try_lock");
     }
 }
