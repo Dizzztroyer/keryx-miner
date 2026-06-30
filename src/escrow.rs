@@ -95,6 +95,15 @@ pub struct EscrowWatcher {
     /// Outpoint (txid, output_index) of the claim TX currently in flight.
     pub pending_claim_txid: Option<String>,
     pub pending_claim_output_index: Option<u32>,
+    /// Deterministic transaction ID of the claim TX we actually submitted, computed
+    /// before sending it. The gRPC layer routes a `SubmitTransactionResponse` to
+    /// `on_submit_response` only when its `transaction_id` matches this value, so an
+    /// unrelated response (e.g. for an AiResponse TX submitted over the same stream
+    /// while a claim is also in flight) can't be mistaken for the claim's outcome.
+    /// `None` only if txid computation itself fails (malformed TX), in which case the
+    /// caller falls back to the old "any response while pending" behavior rather than
+    /// blocking the claim slot forever.
+    pub pending_claim_expected_txid: Option<String>,
     /// DAA score of the most recent block seen — used to set per-entry orphan cooldowns.
     last_daa_score: u64,
     /// O(1) dedup of tracked outpoints ("{txid}:{output_index}") so tracking a coinbase
@@ -149,6 +158,7 @@ impl EscrowWatcher {
             state_path,
             pending_claim_txid: None,
             pending_claim_output_index: None,
+            pending_claim_expected_txid: None,
             last_daa_score: 0,
             outpoint_set: HashSet::new(),
             block_index: HashMap::new(),
@@ -329,6 +339,18 @@ impl EscrowWatcher {
                     entry.output_index,
                     entry.confirm_daa + CHALLENGE_WINDOW_BLOCKS
                 );
+                // Compute the claim TX's own deterministic txid so the response
+                // handler can verify a `SubmitTransactionResponse` actually corresponds
+                // to THIS claim, not to some other TX (AiResponse, a second
+                // race-condition claim, etc.) submitted over the same stream while this
+                // claim is in flight.
+                self.pending_claim_expected_txid = crate::client::grpc::KeryxdHandler::compute_rpc_txid(&tx);
+                if self.pending_claim_expected_txid.is_none() {
+                    warn!(
+                        "EscrowWatcher: could not compute expected txid for claim TX (entry {}:{}) — falling back to unverified response matching",
+                        entry.coinbase_txid, entry.output_index
+                    );
+                }
                 self.pending_claim_output_index = Some(entry.output_index);
                 self.pending_claim_txid = Some(entry.coinbase_txid);
                 Some(tx)
@@ -340,6 +362,30 @@ impl EscrowWatcher {
         }
     }
 
+    /// Whether an incoming `SubmitTransactionResponse`'s `transaction_id` corresponds to
+    /// the claim TX currently in flight, if any.
+    ///
+    /// Returns `false` outright when no claim is pending. When a claim IS pending, matches
+    /// the response's txid against `pending_claim_expected_txid` — the txid we computed for
+    /// our own claim TX before submitting it — rather than just "a claim happens to be
+    /// pending right now". Without this, any other transaction submitted over the same
+    /// stream while a claim is in flight (e.g. an AiResponse TX from `poll_inference`, which
+    /// runs independently of escrow claims) could be misrouted here as if it were the
+    /// claim's outcome, silently dropping the real claim response and potentially causing a
+    /// duplicate claim submission that gets rejected as a double-spend and misread as a slash.
+    ///
+    /// Falls back to matching unconditionally (`true`) if `pending_claim_expected_txid` is
+    /// `None` — i.e. txid computation itself failed for the claim TX — so a computation
+    /// failure degrades to the old, less precise behavior instead of wedging the "one claim
+    /// in flight" slot open forever.
+    pub fn is_response_for_pending_claim(&self, response_txid: &str) -> bool {
+        self.pending_claim_txid.is_some()
+            && self
+                .pending_claim_expected_txid
+                .as_deref()
+                .map_or(true, |expected| expected == response_txid)
+    }
+
     /// Called when a SubmitTransactionResponse arrives for a pending claim TX.
     pub fn on_submit_response(&mut self, error: Option<String>) {
         let txid = match self.pending_claim_txid.take() {
@@ -347,6 +393,7 @@ impl EscrowWatcher {
             None => return,
         };
         let out_idx = self.pending_claim_output_index.take().unwrap_or(1);
+        self.pending_claim_expected_txid = None;
 
         match error {
             None => {
@@ -772,4 +819,151 @@ fn decode_address(addr: &str) -> Result<(u16, [u8; 32]), String> {
     let mut spk = [0u8; 32];
     spk.copy_from_slice(&bytes[1..33]);
     Ok((version, spk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 32 zero-cost throwaway scalar: well below the secp256k1 curve order, so it's always a
+    // valid private key. Used only to exercise EscrowWatcher's bookkeeping, never for a real
+    // signature whose security matters.
+    fn test_privkey_hex() -> String {
+        "11".repeat(32) // 64 hex chars = 32 bytes
+    }
+
+    /// Builds a synthetic Kaspa-style bech32 address (`prefix:<data><8 dummy chars>`).
+    /// `decode_address` here never verifies the checksum (it just drops the trailing 8
+    /// chars), so any 8 valid-charset filler characters work — this only needs to round-trip
+    /// through the version/spk decoding, not be a real network-accepted address.
+    fn test_address() -> String {
+        const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        let mut bytes = vec![0u8]; // version 0
+        bytes.extend_from_slice(&[7u8; 32]); // arbitrary 32-byte "pubkey"
+
+        let mut data5: Vec<u8> = Vec::new();
+        let mut buf: u32 = 0;
+        let mut bits: u32 = 0;
+        for b in &bytes {
+            buf = (buf << 8) | *b as u32;
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                data5.push(((buf >> bits) & 0x1f) as u8);
+            }
+        }
+        if bits > 0 {
+            data5.push(((buf << (5 - bits)) & 0x1f) as u8);
+        }
+        let data_str: String = data5.iter().map(|&i| CHARSET[i as usize] as char).collect();
+        format!("keryxtest:{}{}", data_str, "qqqqqqqq")
+    }
+
+    fn test_watcher() -> EscrowWatcher {
+        let state_path = std::env::temp_dir().join(format!(
+            "escrow_test_state_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        EscrowWatcher::new(&test_privkey_hex(), &test_address(), state_path).expect("watcher should construct")
+    }
+
+    fn matured_entry(coinbase_txid: &str) -> EscrowEntry {
+        EscrowEntry {
+            coinbase_txid: coinbase_txid.to_string(),
+            block_hash: String::new(),
+            confirm_daa: 0,
+            amount_sompi: 100_000_000,
+            output_index: 1,
+            claimed: false,
+            slashed: false,
+            orphan_slashed: false,
+            orphan_retries: 0,
+            orphan_retry_after_daa: None,
+            is_inference: false,
+        }
+    }
+
+    const MATURE_DAA: u64 = CHALLENGE_WINDOW_BLOCKS + 50;
+
+    #[test]
+    fn find_claim_records_expected_txid_matching_compute_rpc_txid() {
+        let mut w = test_watcher();
+        let txid_hex = "ab".repeat(32);
+        w.state.entries.push(matured_entry(&txid_hex));
+
+        let tx = w.find_claim(MATURE_DAA).expect("matured entry should produce a claim tx");
+
+        // The expected txid recorded for response-matching must be exactly the deterministic
+        // id of the tx we are about to submit — computed the same way the gRPC layer would
+        // compute it for an unrelated tx, confirming the two sides agree.
+        let independently_computed = crate::client::grpc::KeryxdHandler::compute_rpc_txid(&tx);
+        assert!(independently_computed.is_some(), "compute_rpc_txid should succeed on a well-formed claim tx");
+        assert_eq!(w.pending_claim_expected_txid, independently_computed);
+        assert_eq!(w.pending_claim_txid, Some(txid_hex));
+    }
+
+    #[test]
+    fn is_response_for_pending_claim_rejects_unrelated_txid() {
+        // Regression test for the bug this fix addresses: a response for some OTHER
+        // transaction (e.g. an AiResponse tx submitted by poll_inference) must not be
+        // mistaken for the claim's own response just because a claim happens to be pending.
+        let mut w = test_watcher();
+        let txid_hex = "cd".repeat(32);
+        w.state.entries.push(matured_entry(&txid_hex));
+        w.find_claim(MATURE_DAA).expect("matured entry should produce a claim tx");
+
+        let expected = w.pending_claim_expected_txid.clone().expect("expected txid should be set");
+        let unrelated_txid = "ff".repeat(32);
+        assert_ne!(expected, unrelated_txid, "test setup sanity check");
+
+        assert!(!w.is_response_for_pending_claim(&unrelated_txid));
+        assert!(w.is_response_for_pending_claim(&expected));
+    }
+
+    #[test]
+    fn is_response_for_pending_claim_false_when_no_claim_pending() {
+        let w = test_watcher();
+        assert!(w.pending_claim_txid.is_none());
+        assert!(!w.is_response_for_pending_claim("anything"));
+        assert!(!w.is_response_for_pending_claim(""));
+    }
+
+    #[test]
+    fn is_response_for_pending_claim_falls_back_when_expected_txid_unknown() {
+        // Defensive fallback path: if we somehow couldn't compute the expected txid for our
+        // own claim tx, don't permanently wedge the "one claim in flight" slot — fall back to
+        // matching unconditionally, same as the pre-fix behavior.
+        let mut w = test_watcher();
+        w.pending_claim_txid = Some("ab".repeat(32));
+        w.pending_claim_output_index = Some(1);
+        w.pending_claim_expected_txid = None;
+
+        assert!(w.is_response_for_pending_claim("literally anything"));
+    }
+
+    #[test]
+    fn on_submit_response_clears_expected_txid() {
+        let mut w = test_watcher();
+        let txid_hex = "ef".repeat(32);
+        w.state.entries.push(matured_entry(&txid_hex));
+        w.find_claim(MATURE_DAA).expect("matured entry should produce a claim tx");
+        assert!(w.pending_claim_expected_txid.is_some());
+
+        w.on_submit_response(None);
+
+        assert!(w.pending_claim_txid.is_none());
+        assert!(w.pending_claim_expected_txid.is_none());
+        assert!(w.state.entries.iter().find(|e| e.coinbase_txid == txid_hex).unwrap().claimed);
+    }
+
+    #[test]
+    fn decode_address_roundtrips_test_helper() {
+        // Sanity check on the test helper itself: confirms test_address() actually decodes
+        // to the version/pubkey we encoded, so the other tests aren't silently exercising a
+        // construction failure instead of the real logic.
+        let (version, spk) = decode_address(&test_address()).expect("test_address should decode");
+        assert_eq!(version, 0);
+        assert_eq!(spk, [7u8; 32]);
+    }
 }
