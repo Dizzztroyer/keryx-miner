@@ -373,7 +373,7 @@ impl KeryxdHandler {
     ///
     /// For each input (sig script excluded): txid(32B) | index(u32 LE) | 0u64(empty var_bytes) | seq(u64 LE)
     /// For each output: amount(u64 LE) | spk_version(u16 LE) | script_len(u64 LE) | script
-    fn compute_rpc_txid(tx: &crate::proto::RpcTransaction) -> Option<String> {
+    pub(crate) fn compute_rpc_txid(tx: &crate::proto::RpcTransaction) -> Option<String> {
         const KEY: &[u8] = b"TransactionID";
         let mut h = blake2b_simd::Params::new().hash_length(32).key(KEY).to_state();
 
@@ -650,7 +650,24 @@ impl KeryxdHandler {
                 Some(e) => warn!("Failed submitting block: {:?}", e),
             },
             Payload::SubmitTransactionResponse(res) => {
-                if self.escrow_watcher.as_ref().map_or(false, |w| w.pending_claim_txid.is_some()) {
+                // A claim and an AiResponse TX can both be in flight on this same stream
+                // (poll_inference submits AiResponse independently of escrow claims), and
+                // both produce a SubmitTransactionResponse with no other correlation than
+                // arrival order. Gating solely on "is a claim pending" (the old check)
+                // meant an AiResponse's response could be consumed as the claim's outcome
+                // and vice versa — in the worst case the claim's real response is dropped,
+                // the claim slot is freed early, a duplicate claim TX gets submitted for
+                // the same still-pending entry, the node rejects it as a double-spend, and
+                // that rejection (matching neither "orphan" nor "sequence lock") gets
+                // misread as a genuine slash on an entry that was never actually invalid.
+                // Verify the response's transaction_id against the txid we computed for
+                // the claim TX before submitting it, so only the claim's own response is
+                // routed to the escrow watcher.
+                let is_claim_response = self
+                    .escrow_watcher
+                    .as_ref()
+                    .map_or(false, |w| w.is_response_for_pending_claim(&res.transaction_id));
+                if is_claim_response {
                     let err = res.error.map(|e| e.message);
                     self.escrow_watcher.as_mut().unwrap().on_submit_response(err);
                 } else if let Some(e) = res.error {
